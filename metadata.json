@@ -1,0 +1,9 @@
+{
+    "uuid": "nexus-battery-guard@sameiflovi",
+    "name": "NEXUS BATTERY GUARD",
+    "description": "Monitor independiente de batería y notificaciones inteligentes para Cinnamon.",
+    "version": "5.1.0",
+    "cinnamon-version": [
+        "6.8"
+    ]
+}

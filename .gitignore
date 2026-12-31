@@ -1,0 +1,12 @@
+# Respaldos locales
+backups/
+*.bak
+
+# Archivos temporales
+*~
+*.swp
+*.tmp
+
+# Archivos del sistema
+.DS_Store
+Thumbs.db
