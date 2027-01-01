@@ -8,7 +8,7 @@ Extensión independiente para Cinnamon que monitoriza el estado de la batería y
 - Detección de alimentación externa.
 - Notificación personalizada al 30%.
 - Alertas sonoras de batería baja y crítica.
-- Cuenta regresiva de 90 segundos para solicitar la hibernación al alcanzar el nivel crítico configurado.
+- Cuenta regresiva de 60 segundos para solicitar la hibernación al alcanzar el nivel crítico configurado.
 - Opción para cancelar la cuenta regresiva.
 - Detección de suspensión y reanudación del sistema.
 - Atajos de teclado para pruebas de desarrollo.

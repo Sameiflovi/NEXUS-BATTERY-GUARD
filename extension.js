@@ -17,7 +17,7 @@ const LEVEL_7 = 7;
 const LEVEL_6 = 6;
 const LEVEL_5 = 5;
 const POPUP_DURATION_MS = 15000;
-const HIBERNATE_COUNTDOWN_SECONDS = 90;
+const HIBERNATE_COUNTDOWN_SECONDS = 60;
 const HIBERNATE_TEST_COUNTDOWN_SECONDS = 5;
 const RESUME_CHECK_INTERVAL_SECONDS = 2;
 const RESUME_DETECTION_THRESHOLD_SECONDS = 3;
@@ -73,6 +73,12 @@ let _patchedShowNotificationCompleted = null;
 
 let _notificationSources = [];
 let _batterySoundProcess = null;
+let _paplayPath = null;
+let _paplayLookupDone = false;
+
+let _hibernateAvailabilityCheckPending = false;
+let _hibernateAvailabilityRequestId = 0;
+let _hibernateAvailabilityCancellable = null;
 
 let _criticalPopup = null;
 let _criticalPopupTimeoutId = 0;
@@ -301,6 +307,10 @@ function refreshBattery() {
         }
 
         if (!onBattery) {
+            if (_hibernateAvailabilityCheckPending) {
+                closeCriticalBatteryPopup();
+            }
+
             if (_hibernateCountdownSourceId && !_hibernateCountdownIsTest) {
                 cancelHibernateCountdown(
                     "se conectó alimentación externa"
@@ -527,8 +537,24 @@ function playBatteryAlertSound(isCritical, logPlayback = true) {
         if (_batterySoundProcess)
             return;
 
+        if (!_paplayLookupDone) {
+            _paplayPath = GLib.find_program_in_path("paplay");
+            _paplayLookupDone = true;
+
+            if (!_paplayPath) {
+                logError(
+                    "No se encontró paplay. Las alertas visuales seguirán funcionando, " +
+                    "pero no habrá sonido. Instala el paquete que proporciona paplay " +
+                    "(por ejemplo, pulseaudio-utils en Debian/Ubuntu)."
+                );
+            }
+        }
+
+        if (!_paplayPath)
+            return;
+
         const process = Gio.Subprocess.new(
-            ["/usr/bin/paplay", filename],
+            [_paplayPath, filename],
             Gio.SubprocessFlags.STDOUT_SILENCE |
             Gio.SubprocessFlags.STDERR_SILENCE
         );
@@ -619,6 +645,91 @@ function cancelHibernateCountdown(reason, userInitiated = false) {
 }
 
 
+function cancelHibernateAvailabilityCheck() {
+    _hibernateAvailabilityRequestId++;
+
+    const cancellable = _hibernateAvailabilityCancellable;
+
+    _hibernateAvailabilityCancellable = null;
+    _hibernateAvailabilityCheckPending = false;
+
+    if (cancellable)
+        cancellable.cancel();
+}
+
+
+function checkHibernateAvailability(callback) {
+    if (_hibernateAvailabilityCheckPending)
+        return;
+
+    const requestId = ++_hibernateAvailabilityRequestId;
+    const cancellable = new Gio.Cancellable();
+
+    _hibernateAvailabilityCancellable = cancellable;
+    _hibernateAvailabilityCheckPending = true;
+
+    try {
+        Gio.DBus.system.call(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "CanHibernate",
+            null,
+            null,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            cancellable,
+            (connection, result) => {
+                let status = null;
+                let requestError = null;
+
+                // Finalizar siempre la operación D-Bus, incluso si fue cancelada.
+                try {
+                    status = connection.call_finish(result).deep_unpack()[0];
+                } catch (error) {
+                    requestError = error;
+                }
+
+                // Ignorar respuestas antiguas o consultas canceladas.
+                if (requestId !== _hibernateAvailabilityRequestId)
+                    return;
+
+                _hibernateAvailabilityCheckPending = false;
+                _hibernateAvailabilityCancellable = null;
+
+                if (requestError) {
+                    logError(
+                        "No se pudo comprobar la hibernación: " +
+                        requestError
+                    );
+
+                    callback(false, "error");
+                    return;
+                }
+
+                const available =
+                    status === "yes" || status === "challenge";
+
+                callback(available, status);
+            }
+        );
+
+    } catch (error) {
+        if (requestId !== _hibernateAvailabilityRequestId)
+            return;
+
+        _hibernateAvailabilityCheckPending = false;
+        _hibernateAvailabilityCancellable = null;
+
+        logError(
+            "Error iniciando la comprobación de hibernación: " + error
+        );
+
+        callback(false, "error");
+    }
+}
+
+
 function requestSystemHibernate() {
     logInfo(
         "Cuenta regresiva finalizada. Solicitando hibernación a systemd-logind."
@@ -684,6 +795,70 @@ function startHibernateCountdown(isTest) {
     if (!_hibernateCountdownLabel)
         throw new Error("No existe el indicador visual del cronómetro.");
 
+    // La simulación no consulta ni solicita hibernación real.
+    if (testMode) {
+        runHibernateCountdown(true);
+        return;
+    }
+
+    _hibernateCountdownLabel.set_text(
+        "Comprobando si el sistema admite la hibernación..."
+    );
+
+    checkHibernateAvailability((available, status) => {
+        if (!_hibernateCountdownLabel)
+            return;
+
+        if (!available) {
+            let message;
+
+            if (status === "na") {
+                message =
+                    "Este equipo o su configuración no admite la hibernación. " +
+                    "Conecta el cargador.";
+            } else if (status === "no") {
+                message =
+                    "Tu usuario no tiene permiso para hibernar el equipo. " +
+                    "Conecta el cargador.";
+            } else if (
+                status === "inhibited" ||
+                status === "inhibitor-blocked" ||
+                status === "challenge-inhibitor-blocked"
+            ) {
+                message =
+                    "La hibernación está bloqueada por el sistema. " +
+                    "Conecta el cargador.";
+            } else {
+                message =
+                    "No se pudo comprobar la disponibilidad de hibernación. " +
+                    "No se iniciará automáticamente. Conecta el cargador.";
+            }
+
+            _hibernateCountdownLabel.set_text(message);
+
+            if (_hibernateCancelButton)
+                _hibernateCancelButton.hide();
+
+            logError(
+                "Cuenta regresiva no iniciada. Estado de hibernación: " +
+                status + "."
+            );
+
+            return;
+        }
+
+        if (status === "challenge") {
+            logInfo(
+                "La hibernación está disponible, pero puede requerir autorización."
+            );
+        }
+
+        runHibernateCountdown(false);
+    });
+}
+
+
+function runHibernateCountdown(testMode) {
     const duration = testMode
         ? HIBERNATE_TEST_COUNTDOWN_SECONDS
         : HIBERNATE_COUNTDOWN_SECONDS;
@@ -767,6 +942,8 @@ function startHibernateCountdown(isTest) {
 
 
 function closeCriticalBatteryPopup() {
+    cancelHibernateAvailabilityCheck();
+
     if (_criticalPopupTimeoutId) {
         GLib.source_remove(_criticalPopupTimeoutId);
         _criticalPopupTimeoutId = 0;
@@ -1189,7 +1366,7 @@ function installTestHotkeyReal() {
     if (_testHotkeyRealRegistered) {
         logInfo(
             "Atajo temporal registrado: Super+Alt+Shift+H. " +
-            "Inicia la cuenta regresiva REAL de 90 segundos."
+            "Inicia la cuenta regresiva REAL de 60 segundos."
         );
     } else {
         logError(
@@ -1361,6 +1538,9 @@ function disable() {
 
         _batterySoundProcess = null;
     }
+
+    _paplayPath = null;
+    _paplayLookupDone = false;
 
     closeCriticalBatteryPopup();
     removeNotificationPatch();
